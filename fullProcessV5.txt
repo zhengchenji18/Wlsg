@@ -1,0 +1,1413 @@
+(async () => {
+  // ============================================================================
+  // WULIN SG — FULL PROCESS V5 (one paste, auto-navigate, looping)
+  //
+  // LOOP until all 3 recruit queues are full. Each cycle:
+  //   0) FIRST check 征兵: if all 3 army queues are already full, skip box-opening
+  //      entirely (no point gathering resources we cannot queue).
+  //   A) navigate to 我的锦囊, open 钻石锦囊 until one hit each of 木材/泥土/铁矿
+  //      (the VERY FIRST box round also requires 粮食; later rounds do not).
+  //   B) navigate to 征兵, then EXACTLY:
+  //      1. decide the branch by looking ONLY at 修罗 / 霸王骑 (prefer 霸王骑) — not 对楼车,
+  //      2. fill the chosen branch (all free lines, ≥80%-of-cap gate),
+  //      3. go straight to 对楼车 and fill it (all free lines, same 80% gate),
+  //      4. spillover — if the branch was the preferred one and 对楼车 ended full, try the
+  //         OTHER branch with the leftover resources (e.g. branch=霸王骑 → try 修罗).
+  //   Out of resources → cycle repeats. Stop when all 3 queues are full (or no progress).
+  // THEN speed up every queue line with 礼金券 (speedUpArmyV5 logic).
+  //
+  // Robustness: poll-based waits, classify-then-decide popups, fatal-vs-retryable.
+  //   - fail()      = retryable (latency timeout / render glitch / missing button).
+  //   - failFatal() = money safety (金币 moved). NEVER retried; aborts the whole run.
+  // 钻石锦囊 and 礼金券 are plentiful, so transient misses just retry.
+  // 金币 is NEVER spent: boxes cost 钻石锦囊, recruiting costs resources, speed-up
+  // pays with 礼金券. Any 金币 change aborts immediately.
+  // ============================================================================
+
+  const CFG = {
+    // ---- box phase ----
+    maxBoxes: 80,            // hard cap so we never loop forever
+    maxBoxFailures: 6,       // consecutive retryable failures before giving up
+    boxConfirmTimeoutMs: 15000,
+    boxResultTimeoutMs: 16000,
+    betweenBoxesWaitMs: 600,
+
+    // ---- recruit phase ----
+    // lineCap = the per-line recruit cap for that troop; the 80% fill gate is measured
+    // against it (修罗 500×0.8=400, 霸王骑 250×0.8=200, 对楼车 125×0.8=100).
+    targets: [
+      { tab: '步兵营', panelId: 'soldier_train_1', troop: '修罗', soldierId: '124', lineCap: 500 },
+      { tab: '骑兵营', panelId: 'soldier_train_2', troop: '霸王骑', soldierId: '128', lineCap: 250 },
+      { tab: '攻城武器', panelId: 'soldier_train_3', troop: '对楼车', soldierId: '129', lineCap: 125 }
+    ],
+    maxTargetRetries: 3,
+    tabSwitchWaitMs: 1800,
+    popupTimeoutMs: 15000,
+    popupStableMs: 700,
+    afterSubmitWaitMs: 2500,
+    betweenTargetsWaitMs: 1800,
+
+    // ---- recruit allocation ----
+    // Pick ONE branch (霸王骑 or 修罗), never both:
+    //   'ba'  = prefer 霸王骑 whenever it has a free line; else 修罗.
+    //   'xiu' = prefer 修罗 when it has ≥2 free lines; else 霸王骑.
+    // Order: fill the chosen branch FIRST (as many lines as pass the 80% gate), then
+    // spend the leftover resources on 对楼车 (also multiple lines, same 80% gate).
+    branchPreference: 'ba',
+    // A line is only worth recruiting if its max can fill ≥this fraction of the troop's
+    // lineCap; otherwise skip it rather than burn a queue line on scraps.
+    minLineFillRatio: 0.8,
+    assumedLineCap: 500,        // fallback when a target has no lineCap and the popup hides (max/limit)
+
+    // ---- navigation ----
+    navRetries: 4,
+    navTimeoutMs: 15000,
+    navBackoffMs: 1500,
+    tabSettleMs: 2500,
+    tabRowsTimeoutMs: 10000,
+    tabFindTimeoutMs: 12000,    // poll window for a 征兵 sub-tab to become visible/clickable
+
+    // ---- shared ----
+    pollMs: 80,
+    popupUnknownGraceMs: 3000,
+    closeGoneTimeoutMs: 12000,
+    afterCloseWaitMs: 400,
+    retryBackoffMs: 2500,
+
+    // ---- loop ----
+    maxCycles: 30,             // hard cap on box→recruit cycles
+    maxNoProgressCycles: 2,    // stop if this many cycles in a row recruit 0 lines
+    safetyMaxLinesPerTab: 6,   // hard ceiling on recruit lines per tab per cycle (queue max is 5)
+
+    // ---- speed-up phase (speedUpArmyV5 logic) ----
+    speedupTabLabels: ['步兵营', '骑兵营', '攻城武器'],
+    maxSpeedupsPerLine: 4,     // each queue line can be sped up at most 4 times
+    maxLineRetries: 3,
+    popupReadyTimeoutMs: 60000,
+    popupResultTimeoutMs: 60000,
+    tabActiveTimeoutMs: 15000,
+    tabPostReadyWaitMs: 400,
+    betweenRoundsWaitMs: 150,
+    betweenLinesWaitMs: 350,
+    minGiftToRun: 3,           // below this 礼金券, skip the speed-up phase
+    expectedPrompt: /缩减50%.*时间|时间.*缩减50%|缩短50%.*时间|时间.*缩短50%/,
+    successText: /激活成功.*(缩减|缩短).*50%|激活成功.*时间.*(缩减|缩短)了?50%/,
+    maxReachedText: /当前城池没有征募兵任务|最少10秒一个|没有征募.*任务|没有.*征募兵任务/,
+    insufficientGiftText: /礼金券不足|礼金不足|余额不足|不足以支付|礼金券.*不足/,
+    softErrorText: /系统繁忙|请稍后|网络.*错误|请求.*失败|操作失败|超时|刷新后.*重试/
+  };
+
+  // Required = needed to stop the box phase. 粮食 is tracked but not required.
+  const RESOURCE_RULES = {
+    '木材': { name: 'Wood', required: true, hit: false, gained: 0 },
+    '泥土': { name: 'Clay', required: true, hit: false, gained: 0 },
+    '铁矿': { name: 'Iron', required: true, hit: false, gained: 0 },
+    '粮食': { name: 'Food', required: false, hit: false, gained: 0 }
+  };
+
+  const state = { boxesOpened: 0, lastPopupText: '', lastPopupAt: 0 };
+
+  // ---------------------------------------------------------------------------
+  // Shared toolkit (from speedUpArmyV5)
+  // ---------------------------------------------------------------------------
+  const clean = (s) => String(s || '').replace(/\s+/g, '');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const log = (...args) => console.log('[full-process-v5]', ...args);
+
+  class StopError extends Error {
+    constructor(msg, fatal) {
+      super('STOPPED: ' + msg);
+      this.fatal = !!fatal;
+    }
+  }
+  const fail = (msg) => { throw new StopError(msg, false); };
+  const failFatal = (msg) => { throw new StopError(msg, true); };
+
+  const popup = () => document.querySelector('#contents_table1');
+
+  function isVisible(el) {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle ? getComputedStyle(el) : null;
+      return !!(
+        (el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
+        (!style || (style.display !== 'none' && style.visibility !== 'hidden'))
+      );
+    } catch (e) {
+      return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    }
+  }
+
+  function visibleControls(root) {
+    if (!root) return [];
+    return Array.from(root.querySelectorAll('img, input, button, a, span')).filter(isVisible);
+  }
+
+  function popupFullText(p = popup()) {
+    return clean(p?.innerText || p?.textContent || '');
+  }
+
+  function popupBodyText(p = popup()) {
+    if (!p) return '';
+    const body = p.querySelector('.kj_c_b') || p.querySelector('.kj_c') || p;
+    return clean(body.innerText || body.textContent || '');
+  }
+
+  const popupText = () => popupFullText();
+
+  const numFrom = (selector) => {
+    const txt = clean(document.querySelector(selector)?.textContent || '');
+    const n = Number(txt.replace(/[^0-9.-]/g, ''));
+    return Number.isFinite(n) ? n : NaN;
+  };
+
+  const goldNow = () => numFrom('#main_money');
+  const giftNow = () => numFrom('#gift_money');
+
+  async function waitFor(fn, timeoutMs, stepMs = CFG.pollMs) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const v = fn();
+      if (v) return v;
+      await sleep(stepMs);
+    }
+    return null;
+  }
+
+  function findCloseButton(p = popup()) {
+    if (!p) return null;
+    const match = (el) => {
+      const txt = clean(el.innerText || el.textContent || el.value || el.alt || el.title || '');
+      const src = clean(el.src || el.getAttribute?.('src') || '');
+      const rel = clean(el.getAttribute?.('rel') || '');
+      return /n_gb\.gif|jz_b_6\.gif|close\.gif/i.test(src) || rel === 'remove' || txt === '关闭' || txt === '关';
+    };
+    const footer = p.querySelector('.kj_c_c') || p;
+    return visibleControls(footer).find(match) || visibleControls(p).find(match) || null;
+  }
+
+  async function waitForPopupGoneOrBlank(timeoutMs = CFG.closeGoneTimeoutMs) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const p = popup();
+      if (!p || (!popupFullText(p) && !isVisible(p))) return true;
+      await sleep(CFG.pollMs);
+    }
+    return !popup() || !popupFullText();
+  }
+
+  async function closePopupSafely(reason = '') {
+    const p = popup();
+    if (!p) return true;
+    const txt = popupFullText(p);
+    if (txt) log(`closing popup${reason ? ` (${reason})` : ''}: ${txt.slice(0, 120)}`);
+
+    const btn = findCloseButton(p);
+    if (btn) {
+      btn.click();
+    } else if (window.mask && typeof window.mask.remove === 'function') {
+      try {
+        window.mask.remove();
+        if (popup()) window.mask.remove();
+      } catch (e) {
+        log(`mask.remove failed: ${e.message || e}`);
+      }
+    } else {
+      fail('cannot find close button and mask.remove is unavailable.');
+    }
+
+    const gone = await waitForPopupGoneOrBlank(CFG.closeGoneTimeoutMs);
+    await sleep(CFG.afterCloseWaitMs);
+    return gone;
+  }
+
+  // Generic classify-then-decide loop. An UNRECOGNIZED popup ('unknown') is only
+  // accepted once its text has held identical for popupUnknownGraceMs, so a slowly
+  // rendering popup is never mistaken for a settled result.
+  async function waitForDecision(classify, acceptKinds, timeoutMs, stage) {
+    const end = Date.now() + timeoutMs;
+    let unknownText = null;
+    let unknownSince = 0;
+
+    while (Date.now() < end) {
+      const info = classify(popup());
+
+      if (info.kind === 'unknown') {
+        const t = info.fullText || info.text;
+        if (t === unknownText) {
+          if (acceptKinds.includes('unknown') && Date.now() - unknownSince >= CFG.popupUnknownGraceMs) return info;
+        } else {
+          unknownText = t;
+          unknownSince = Date.now();
+        }
+      } else {
+        unknownText = null;
+        unknownSince = 0;
+        if (acceptKinds.includes(info.kind)) return info;
+      }
+
+      await sleep(CFG.pollMs);
+    }
+
+    const info = classify(popup());
+    fail(`${stage}: timed out waiting for [${acceptKinds.join(', ')}]. kind=${info.kind}, text=${(info.fullText || info.text || '').slice(0, 240)}`);
+  }
+
+  // ===========================================================================
+  // PHASE 2 — box opening (from openBoxV2, ported to poll/retry)
+  // ===========================================================================
+  function getContentsBox() {
+    return document.querySelector('#contents_table1');
+  }
+
+  function getPopupMessageEl() {
+    const el = document.querySelector('#contents_table1 .kj_c_b');
+    if (!el) return null;
+    const text = clean(el.innerText || '');
+    if (!text.includes('开启成功')) return null;
+    return el;
+  }
+
+  function readPopupResult() {
+    const msgEl = getPopupMessageEl();
+    if (!msgEl) return null;
+
+    const text = clean(msgEl.innerText || '');
+    // Example: 恭喜您，开启成功！您获得了444050单位的铁矿资源...
+    const amountMatch = text.match(/获得了([\d,]+)单位的/);
+    const amount = amountMatch ? Number(amountMatch[1].replace(/,/g, '')) || 0 : 0;
+
+    let resource = null;
+    if (text.includes('木材')) resource = '木材';
+    else if (text.includes('泥土')) resource = '泥土';
+    else if (text.includes('铁矿')) resource = '铁矿';
+    else if (text.includes('粮食')) resource = '粮食';
+
+    if (!resource) return { type: 'other', amount, text };
+    return { type: 'resource', resource, amount, text };
+  }
+
+  function allRequiredHit() {
+    return Object.values(RESOURCE_RULES).filter((r) => r.required).every((r) => r.hit);
+  }
+
+  // Confirm popup readiness guard. The game's item_action() reads .checked on a
+  // radio/checkbox, so we must not click 开启 until those inputs exist — this is
+  // what prevented the original "checked of null" crash.
+  function getConfirmPopupInfo() {
+    const box = getContentsBox();
+    if (!box) return { ready: false, reason: 'no contents_table1' };
+
+    const text = clean(box.innerText || '');
+    if (text.includes('开启成功')) return { ready: false, reason: 'result popup' };
+
+    const looksLikeConfirm =
+      text.includes('开启物品') ||
+      text.includes('资源类') ||
+      text.includes('经验类') ||
+      text.includes('功能名称') ||
+      text.includes('钻石锦囊');
+    if (!looksLikeConfirm) return { ready: false, reason: 'not confirm popup yet' };
+
+    const inputs = Array.from(box.querySelectorAll('input[type="radio"], input[type="checkbox"]'));
+    if (inputs.length === 0) return { ready: false, reason: 'confirm inputs not ready' };
+
+    const confirmImg = Array.from(box.querySelectorAll('img')).find((img) => {
+      if (!isVisible(img)) return false;
+      const src = img.getAttribute('src') || '';
+      const html = img.outerHTML || '';
+      return src.includes('n_kq.gif') || html.includes('n_kq.gif');
+    });
+    if (!confirmImg) return { ready: false, reason: 'confirm button not ready' };
+
+    return { ready: true, box, text, inputs, confirmImg };
+  }
+
+  function chooseResourceOption(inputs) {
+    if (!inputs || !inputs.length) return false;
+
+    let chosen = inputs.find((input) => {
+      const nearText = [
+        input.parentElement?.innerText || '',
+        input.closest('label')?.innerText || '',
+        input.nextSibling?.textContent || '',
+        input.previousSibling?.textContent || ''
+      ].join('');
+      return nearText.includes('资源类') || nearText.includes('资源');
+    });
+    if (!chosen) chosen = inputs[0];
+
+    try {
+      if (!chosen.checked) chosen.click();
+      chosen.checked = true;
+      chosen.dispatchEvent(new Event('change', { bubbles: true }));
+      chosen.dispatchEvent(new Event('click', { bubbles: true }));
+      return true;
+    } catch (e) {
+      log(`could not choose resource option: ${e.message || e}`);
+      return false;
+    }
+  }
+
+  function findConfirmButtonSafely() {
+    const info = getConfirmPopupInfo();
+    if (!info.ready) return null;
+    if (!chooseResourceOption(info.inputs)) return null;
+    return info.confirmImg;
+  }
+
+  function findDiamondPouchButton() {
+    const buttons = Array.from(document.querySelectorAll('img[src*="box_start.gif"]'));
+
+    // 钻石锦囊 uses item_box_action(55,...).
+    const exact = buttons.find((img) => {
+      if (!isVisible(img)) return false;
+      const onclick = img.getAttribute('onclick') || '';
+      return onclick.includes('item_box_action(55');
+    });
+    if (exact) return exact;
+
+    // Backup: find the row by text.
+    const row = Array.from(document.querySelectorAll('tr')).find((tr) => (tr.innerText || '').includes('钻石锦囊'));
+    if (!row) return null;
+    return Array.from(row.querySelectorAll('img[src*="box_start.gif"]')).find(isVisible) || null;
+  }
+
+  function classifyBoxPopup(p = popup()) {
+    if (!p) return { kind: 'none', text: '', fullText: '' };
+    const fullText = popupFullText(p);
+    const bodyText = popupBodyText(p);
+    const text = bodyText || fullText;
+    if (!text) return { kind: 'empty', text, fullText };
+
+    if (fullText.includes('开启成功')) return { kind: 'result', text, fullText };
+
+    if (getConfirmPopupInfo().ready) return { kind: 'confirm', text, fullText };
+
+    const looksConfirm = ['开启物品', '资源类', '经验类', '功能名称', '钻石锦囊'].some((k) => fullText.includes(k));
+    if (looksConfirm) return { kind: 'confirm_loading', text, fullText };
+
+    return { kind: 'unknown', text, fullText };
+  }
+
+  // Dedupe + record a successful 开启成功 result. Returns true if it counted.
+  function recordBoxResult(result) {
+    if (!result) return false;
+    const now = Date.now();
+
+    const samePopupTooSoon = result.text === state.lastPopupText && now - state.lastPopupAt < 2500;
+    if (samePopupTooSoon) return false;
+
+    state.lastPopupText = result.text;
+    state.lastPopupAt = now;
+    state.boxesOpened += 1;
+
+    if (result.type === 'resource') {
+      const rule = RESOURCE_RULES[result.resource];
+      if (rule) {
+        rule.hit = true;
+        rule.gained += result.amount || 0;
+        log(`🎁 box #${state.boxesOpened}: hit ${rule.name}/${result.resource} +${result.amount || '?'}`);
+      }
+    } else {
+      log(`🎲 box #${state.boxesOpened}: non-resource result ignored`);
+    }
+    return true;
+  }
+
+  async function doOneBoxRound(startGold) {
+    if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} before opening a box.`);
+
+    // 1. Ensure a fully-rendered confirm popup. Clear any lingering result first.
+    let info = getConfirmPopupInfo();
+    if (!info.ready) {
+      if (popup() && readPopupResult()) {
+        recordBoxResult(readPopupResult());
+        await closePopupSafely('lingering result before round');
+      }
+
+      const pouch = findDiamondPouchButton();
+      if (!pouch) fail('钻石锦囊 pouch button not found on box screen.');
+
+      log('clicking 钻石锦囊');
+      pouch.click();
+
+      const opened = await waitForDecision(classifyBoxPopup, ['confirm', 'result', 'unknown'], CFG.boxConfirmTimeoutMs, 'box confirm');
+      if (opened.kind === 'result') {
+        recordBoxResult(readPopupResult());
+        await closePopupSafely('result straight after pouch');
+        await sleep(CFG.betweenBoxesWaitMs);
+        return;
+      }
+      if (opened.kind !== 'confirm') {
+        await closePopupSafely('unexpected after pouch');
+        fail(`confirm popup did not appear (kind=${opened.kind}).`);
+      }
+      info = getConfirmPopupInfo();
+      if (!info.ready) fail('confirm popup inputs not ready.');
+    }
+
+    // 2. Choose 资源类, click 开启.
+    const confirmBtn = findConfirmButtonSafely();
+    if (!confirmBtn) fail('开启 confirm button not ready.');
+
+    log('clicked 开启');
+    confirmBtn.click();
+
+    // 3. Wait for the result popup, verify 金币 unchanged, record, close.
+    const result = await waitForDecision(classifyBoxPopup, ['result', 'unknown'], CFG.boxResultTimeoutMs, 'box result');
+    if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} after opening a box.`);
+
+    if (result.kind === 'result') {
+      recordBoxResult(readPopupResult());
+    } else {
+      log(`box result unrecognized, continuing. text=${(result.fullText || result.text || '').slice(0, 160)}`);
+    }
+
+    await closePopupSafely('end of box round');
+    await sleep(CFG.betweenBoxesWaitMs);
+  }
+
+  // Reset box tracking so a new cycle re-collects one hit each of 木材/泥土/铁矿.
+  function resetBoxState() {
+    for (const r of Object.values(RESOURCE_RULES)) {
+      r.hit = false;
+      r.gained = 0;
+    }
+    state.boxesOpened = 0;
+    state.lastPopupText = '';
+    state.lastPopupAt = 0;
+  }
+
+  // requireFood: when true, also require a 粮食 hit before stopping (used for the very
+  // first box round only; later rounds stop after 木材/泥土/铁矿 as before).
+  async function openBoxesUntilDone(startGold, requireFood = false) {
+    if (popup() && readPopupResult()) {
+      const existing = readPopupResult();
+      state.lastPopupText = existing.text;
+      state.lastPopupAt = Date.now();
+      await closePopupSafely('stale result before start');
+    }
+
+    const goalMet = () => allRequiredHit() && (!requireFood || RESOURCE_RULES['粮食'].hit);
+    const need = requireFood ? '木材/泥土/铁矿/粮食' : '木材/泥土/铁矿';
+
+    let rounds = 0;
+    let consecutiveFailures = 0;
+
+    while (!goalMet()) {
+      if (rounds >= CFG.maxBoxes) {
+        fail(`opened ${rounds} boxes without getting one each of ${need}; stopping.`);
+      }
+      rounds += 1;
+
+      try {
+        await doOneBoxRound(startGold);
+        consecutiveFailures = 0;
+      } catch (e) {
+        if (e && e.fatal) throw e;
+        consecutiveFailures += 1;
+        log(`box round failed (${consecutiveFailures}/${CFG.maxBoxFailures}): ${e.message || e}`);
+
+        if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} after a failure. Stopping immediately.`);
+        if (popup()) await closePopupSafely('cleanup after box failure');
+
+        if (consecutiveFailures >= CFG.maxBoxFailures) {
+          fail(`giving up after ${consecutiveFailures} consecutive box failures.`);
+        }
+        await sleep(CFG.retryBackoffMs * consecutiveFailures);
+      }
+    }
+
+    const gained = Object.entries(RESOURCE_RULES)
+      .map(([cn, r]) => `${r.name}/${cn}+${r.gained}`)
+      .join(' ');
+    log(`box phase done: ${state.boxesOpened} box(es). ${gained}`);
+    return { boxesOpened: state.boxesOpened, gained };
+  }
+
+  // ===========================================================================
+  // PHASE 4 — recruiting (from gatherAmryV1, ported to poll/retry)
+  // ===========================================================================
+  async function waitForPopupStable(timeoutMs = CFG.popupTimeoutMs) {
+    const p = await waitFor(() => popup(), timeoutMs);
+    if (!p) fail('popup did not appear.');
+
+    let last = '';
+    let stableSince = Date.now();
+    const end = Date.now() + timeoutMs;
+
+    while (Date.now() < end) {
+      const now = popupText();
+      if (now && now === last) {
+        if (Date.now() - stableSince >= CFG.popupStableMs) return p;
+      } else {
+        last = now;
+        stableSince = Date.now();
+      }
+      await sleep(CFG.pollMs);
+    }
+    return p;
+  }
+
+  function getActivePanel() {
+    return (
+      document.querySelector('#military_soldiers [id^="soldier_train_"].active-tab-body') ||
+      Array.from(document.querySelectorAll('#military_soldiers [id^="soldier_train_"]')).find(isVisible) ||
+      document.querySelector('#military_soldiers') ||
+      document
+    );
+  }
+
+  function getTabByLabel(label) {
+    // Prefer the visible anchor inside the 征兵 sub-nav; fall back to any visible anchor.
+    const navi = document.querySelector('#military_soldiers_navi');
+    if (navi) {
+      const hit = Array.from(navi.querySelectorAll('a'))
+        .filter(isVisible)
+        .find((a) => clean(a.textContent) === label);
+      if (hit) return hit;
+    }
+    return Array.from(document.querySelectorAll('a'))
+      .filter(isVisible)
+      .find((a) => clean(a.textContent) === label) || null;
+  }
+
+  function parseQueueCount(root = getActivePanel()) {
+    const txt = clean(root.innerText || root.textContent || '');
+
+    // Active queue: shows "队列数:X/Y".
+    const m = txt.match(/队列数[:：]?(\d+)\/(\d+)/);
+    if (m) {
+      return { used: Number(m[1]), max: Number(m[2]), full: Number(m[1]) >= Number(m[2]) };
+    }
+
+    // EMPTY queue (0 lines): the "队列数:X/Y" line is not rendered at all, but the panel
+    // description always states the cap — "(您最多可以有 N 条征兵队列 …)". Treat as 0 used,
+    // i.e. all lines free. Without this, an empty tab read as null was wrongly treated as
+    // "no free lines" by the branch decision and skipped (e.g. an empty 霸王骑).
+    const capM = txt.match(/最多可以有(\d+)条/);
+    if (capM && txt.includes('征兵队列')) {
+      const max = Number(capM[1]);
+      return { used: 0, max, full: 0 >= max };
+    }
+
+    return null;
+  }
+
+  async function switchToTab(target) {
+    if (popup()) await closePopupSafely('before tab switch');
+
+    // The 征兵 sub-tabs may still be rendering (or the screen briefly lost focus);
+    // poll for the tab, and re-enter the 征兵 screen once before giving up.
+    let tab = await waitFor(() => getTabByLabel(target.tab), CFG.tabFindTimeoutMs);
+    if (!tab) {
+      log(`tab ${target.tab} not visible yet; re-navigating to 征兵.`);
+      await navToRecruitScreen();
+      tab = await waitFor(() => getTabByLabel(target.tab), CFG.tabFindTimeoutMs);
+    }
+    if (!tab) fail(`cannot find tab: ${target.tab}`);
+
+    log(`switching to ${target.tab}`);
+    tab.click();
+
+    await sleep(CFG.tabSwitchWaitMs);
+
+    // Wait for this tab's panel to actually render the troop (visibility-aware innerText).
+    await waitFor(() => {
+      const panel = getActivePanel();
+      const txt = clean(panel.innerText || panel.textContent || '');
+      return txt.includes(target.troop);
+    }, CFG.tabFindTimeoutMs);
+
+    await sleep(500);
+  }
+
+  function findTargetRecruitCard(target) {
+    const root = getActivePanel();
+    const cards = Array.from(root.querySelectorAll('.sg_zb_boxleft, .sg_zb_boxright')).filter(isVisible);
+
+    const card = cards.find((c) => clean(c.querySelector('.sg_zb_b_name')?.textContent || '') === target.troop);
+    if (!card) return { card: null, recruitLink: null, reason: `cannot find troop card for ${target.troop}` };
+
+    const recruitLink = Array.from(card.querySelectorAll('a'))
+      .filter(isVisible)
+      .find((a) => {
+        const onclick = a.getAttribute('onclick') || '';
+        return (
+          onclick.includes('/modules/train.php') &&
+          onclick.includes('action=show') &&
+          onclick.includes('type=train_JunDui') &&
+          onclick.includes(`soldier_id=${target.soldierId}`)
+        );
+      });
+    if (!recruitLink) return { card, recruitLink: null, reason: `${target.troop} recruit button is not clickable or not available` };
+
+    return { card, recruitLink, reason: '' };
+  }
+
+  function parseMaxRecruitFromPopup(target) {
+    const txt = popupText();
+    if (!txt.includes(target.troop)) fail(`popup does not appear to be for ${target.troop}: ${txt.slice(0, 160)}`);
+
+    // Example: (250/317)
+    const m = txt.match(/[（(]\s*(\d+)\s*\/\s*(\d+)\s*[)）]/);
+    if (!m) {
+      const maxEl = Array.from(document.querySelectorAll('#contents_table1 [onclick*="trainClass.addMax"]'))
+        .map((el) => el.getAttribute('onclick') || '')
+        .map((s) => s.match(/addMax\((\d+)\)/))
+        .find(Boolean);
+      if (maxEl) return { maxPossible: Number(maxEl[1]), limit: null };
+      fail(`cannot find max recruit amount like (250/317) in popup: ${txt.slice(0, 180)}`);
+    }
+    return { maxPossible: Number(m[1]), limit: Number(m[2]) };
+  }
+
+  function getAmountInput(p) {
+    return (
+      p.querySelector('#train_soldier_num_1') ||
+      Array.from(p.querySelectorAll('input'))
+        .filter(isVisible)
+        .filter((input) => !input.disabled)
+        .find((input) => {
+          const type = clean(input.type || '').toLowerCase();
+          return (type === 'text' || type === 'number' || type === '') && /^-?\d*$/.test(clean(input.value || ''));
+        }) ||
+      null
+    );
+  }
+
+  function setAmountInput(p, amount, target) {
+    const input = getAmountInput(p);
+    if (!input) fail(`cannot find recruit amount input for ${target.troop}`);
+
+    const maxButton = Array.from(p.querySelectorAll('[onclick*="trainClass.addMax"]'))
+      .filter(isVisible)
+      .find((el) => (el.getAttribute('onclick') || '').includes(`addMax(${amount})`));
+    if (maxButton) maxButton.click();
+
+    input.focus();
+    input.value = String(amount);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: '0' }));
+
+    if (Number(clean(input.value)) !== amount) fail(`amount input did not stay at ${amount}; current value=${input.value}`);
+    return input;
+  }
+
+  function getRecruitSubmitButton(p, target) {
+    const candidates = Array.from(p.querySelectorAll('a, img, input, button, span')).filter(isVisible);
+
+    // Confirm control: <a onclick="... train_JunDui_do ... 'soldier_id'='128' ... sendRequest()"><img src=".../zb_jt_d.gif"></a>
+    const byOnclick = candidates.find((el) => {
+      const node = el.closest?.('a') || el;
+      const onclick = node.getAttribute?.('onclick') || '';
+      return onclick.includes('train_JunDui_do') && onclick.includes('soldier_num') && onclick.includes(`'${target.soldierId}'`);
+    });
+    if (byOnclick) return byOnclick.closest?.('a') || byOnclick;
+
+    const byImage = candidates.find((el) => {
+      const src = clean(el.src || el.getAttribute?.('src') || '');
+      const node = el.closest?.('a') || el;
+      const onclick = node.getAttribute?.('onclick') || '';
+      return /zb_jt_d\.gif/i.test(src) && onclick.includes('train_JunDui_do');
+    });
+    if (byImage) return byImage.closest?.('a') || byImage;
+
+    return null;
+  }
+
+  // Recruit ONE queue line of `target` at the current max. Assumes we are already on
+  // the target's tab. Returns a status object; only 'recruited' should advance to the
+  // next line — any other status means "stop filling this troop".
+  //   - 'below-threshold': the line could not be filled to >minLineFillRatio of its cap,
+  //     so recruiting it would waste a queue line on scraps. We skip it.
+  async function recruitOneLine(target, startGold) {
+    if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} before ${target.troop}.`);
+
+    const queue = parseQueueCount();
+    if (queue?.full) {
+      log(`${target.troop}: queue full ${queue.used}/${queue.max}.`);
+      return { status: 'queue-full' };
+    }
+
+    const { recruitLink, reason } = findTargetRecruitCard(target);
+    if (!recruitLink) {
+      log(`${target.troop}: ${reason}`);
+      return { status: 'no-button' };
+    }
+
+    const openOnclick = recruitLink.getAttribute('onclick') || '';
+    if (!openOnclick.includes(`soldier_id=${target.soldierId}`)) fail(`wrong recruit button detected for ${target.troop}. onclick=${openOnclick}`);
+    if (openOnclick.includes('item_res_action_new') || clean(recruitLink.textContent).includes('激活')) {
+      fail(`refusing to click an activation/speed-up button for ${target.troop}.`);
+    }
+
+    recruitLink.click();
+
+    const p = await waitForPopupStable(CFG.popupTimeoutMs);
+    await waitFor(() => {
+      const txt = popupText();
+      return txt.includes('兵种名称') && txt.includes(target.troop);
+    }, CFG.popupTimeoutMs);
+
+    const { maxPossible, limit } = parseMaxRecruitFromPopup(target);
+    // Prefer the troop's configured lineCap (authoritative caps the user gave), then the
+    // popup's limit, then the global fallback. The 80% gate is measured against this.
+    const cap = target.lineCap || limit || CFG.assumedLineCap;
+    const threshold = Math.max(1, Math.ceil(cap * CFG.minLineFillRatio));
+
+    if (maxPossible <= 0) {
+      log(`${target.troop}: max possible is 0/${limit || '?'}; nothing to recruit.`);
+      await closePopupSafely('zero recruitable');
+      return { status: 'zero' };
+    }
+    if (maxPossible < threshold) {
+      log(`${target.troop}: only ${maxPossible} recruitable (< ${threshold} = ${Math.round(CFG.minLineFillRatio * 100)}% of ${cap}); skipping to avoid wasting a line.`);
+      await closePopupSafely('below threshold');
+      return { status: 'below-threshold', amount: maxPossible, threshold };
+    }
+
+    log(`${target.troop}: setting amount to max ${maxPossible}/${limit || '?'}.`);
+    setAmountInput(p, maxPossible, target);
+
+    const submitBtn = await waitFor(() => getRecruitSubmitButton(p, target), CFG.popupTimeoutMs);
+    if (!submitBtn) fail(`cannot find popup 征募 submit button for ${target.troop}.`);
+
+    // Final safety: still the right troop, right soldier_id, right amount, 金币 unmoved.
+    const finalTxt = popupText();
+    const finalInput = getAmountInput(p);
+    const submitOnclick = submitBtn.getAttribute?.('onclick') || '';
+
+    if (!finalTxt.includes(target.troop)) fail(`final popup safety failed; popup no longer shows ${target.troop}.`);
+    if (!submitOnclick.includes(`'${target.soldierId}'`)) fail(`final submit safety failed; submit onclick is not for ${target.troop}. onclick=${submitOnclick}`);
+    if (!finalInput || Number(clean(finalInput.value)) !== maxPossible) fail(`final amount safety failed for ${target.troop}.`);
+    if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} before confirm.`);
+
+    log(`${target.troop}: clicking popup 征募 submit for ${maxPossible}.`);
+    submitBtn.click();
+
+    // This confirm calls mask.remove(); train_JunDui_do.sendRequest(); — no result popup.
+    await waitFor(() => !popup(), CFG.popupTimeoutMs);
+    await sleep(CFG.afterSubmitWaitMs);
+
+    if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} after recruiting ${target.troop}.`);
+    return { status: 'recruited', amount: maxPossible };
+  }
+
+  // Fill ALL free queue lines of `target`, each at its current max, until the tab's
+  // queue is full or a line can't reach the 80% gate (resources depleted) or no line/
+  // button remains. Reads the tab's own queue to know how many lines exist, so callers
+  // don't need to pre-survey it. Per-line retry mirrors V5; 金币 moves abort.
+  // Returns { recruited, total, full } — `full` = the tab's queue is now at max.
+  async function recruitTroopLines(target, startGold) {
+    await switchToTab(target);
+
+    let recruited = 0;
+    let total = 0;
+
+    // The tab's queue max bounds how many lines we could ever add; the queue-full and
+    // 80%-gate checks inside recruitOneLine are the real stops. safetyMaxLinesPerTab is
+    // just a hard ceiling so a misread can never spin forever.
+    for (let line = 1; line <= CFG.safetyMaxLinesPerTab; line += 1) {
+      let res = null;
+
+      for (let attempt = 1; attempt <= 1 + CFG.maxTargetRetries; attempt += 1) {
+        try {
+          res = await recruitOneLine(target, startGold);
+          break;
+        } catch (e) {
+          if (e && e.fatal) throw e;
+          log(`${target.troop} line ${line}: attempt ${attempt}/${1 + CFG.maxTargetRetries} failed: ${e.message || e}`);
+          if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} after a failure. Stopping immediately.`);
+          if (popup()) await closePopupSafely('cleanup after recruit failure');
+          if (attempt > CFG.maxTargetRetries) {
+            res = { status: 'failed' };
+          } else {
+            await sleep(CFG.retryBackoffMs * attempt);
+          }
+        }
+      }
+
+      if (res && res.status === 'recruited') {
+        recruited += 1;
+        total += res.amount || 0;
+        await sleep(CFG.betweenTargetsWaitMs);
+        continue;
+      }
+
+      // Any non-recruited status (queue-full / below-threshold / zero / no-button) stops
+      // filling this troop for this cycle.
+      log(`${target.troop}: done after ${recruited} line(s) (last status=${res ? res.status : 'none'}).`);
+      break;
+    }
+
+    // Read the final queue state so the caller knows whether this tab is now full.
+    const q = parseQueueCount();
+    const full = q ? q.full : false;
+    return { recruited, total, full };
+  }
+
+  // ONE recruit cycle, exactly as specified:
+  //   1) Decide the branch by visiting ONLY the branch candidates (修罗 / 霸王骑),
+  //      never 对楼车. Honor branchPreference: visit the preferred candidate first; if it
+  //      has a free line, that's the branch. Only if it's full do we check the other.
+  //   2) Fill the chosen branch (80% gate, all its free lines).
+  //   3) Go straight to 对楼车 and fill it (80% gate, all its free lines).
+  //   4) SPILLOVER: if we picked the preferred branch (so the OTHER candidate was never
+  //      checked) and 对楼车 is now full, the leftover resources have nowhere to go — so
+  //      try the other branch too (e.g. branch=霸王骑, 对楼车 full → try 修罗). The 80%
+  //      gate decides whether a line is actually worth recruiting.
+  // Returns { results, recruitedLines, allFull }. allFull is true only when BOTH branch
+  // candidates are full (branch === null) AND 对楼车 is full — i.e. nothing left to do.
+  async function recruitOptimized(startGold) {
+    if (!document.querySelector('#military_soldiers_navi')) fail('征兵 screen not loaded (#military_soldiers_navi missing).');
+    if (popup()) await closePopupSafely('before recruiting');
+
+    const byTroop = {};
+    for (const t of CFG.targets) byTroop[t.troop] = t;
+    const XIU = '修罗', BA = '霸王骑', DUI = '对楼车';
+
+    const results = [];
+
+    // --- 1. Decide the branch — look ONLY at 修罗 / 霸王骑, never 对楼车. ---
+    const order = CFG.branchPreference === 'xiu' ? [XIU, BA] : [BA, XIU];
+    let branch = null;
+    for (const troop of order) {
+      await switchToTab(byTroop[troop]);
+      const q = parseQueueCount();
+      const free = q ? Math.max(0, q.max - q.used) : 0;
+      log(`branch survey ${troop}: queue ${q ? `${q.used}/${q.max}` : '?/?'} → ${free} free line(s).`);
+      if (free >= 1) {
+        branch = troop;
+        break; // preferred candidate has room → that's the branch; don't check the other.
+      }
+    }
+    log(`branch decision (pref=${CFG.branchPreference}): ${branch || 'none (both branch tabs full)'}.`);
+
+    let branchRecruited = 0;
+    let spilloverRecruited = 0;
+
+    // --- 2. Fill the chosen branch (80% gate, all its free lines). ---
+    if (branch) {
+      const r = await recruitTroopLines(byTroop[branch], startGold);
+      branchRecruited = r.recruited;
+      results.push(`${branch} (branch): ${r.recruited} line(s), ${r.total} total${r.full ? ' [full]' : ''}`);
+    } else {
+      results.push('branch: both 修罗 & 霸王骑 are full');
+    }
+
+    // --- 3. Go straight to 对楼车 and fill it (80% gate, all its free lines). ---
+    const rd = await recruitTroopLines(byTroop[DUI], startGold);
+    results.push(`对楼车: ${rd.recruited} line(s), ${rd.total} total${rd.full ? ' [full]' : ''}`);
+
+    // --- 4. Spillover: branch was the preferred candidate (other never checked) and 对楼车
+    //        is now full → spend leftover resources on the other branch (80% gate decides). ---
+    if (branch === order[0] && rd.full) {
+      const other = order[1]; // e.g. branch=霸王骑 → other=修罗
+      log(`对楼车 full and ${other} unchecked; trying spillover into ${other}.`);
+      const ro = await recruitTroopLines(byTroop[other], startGold);
+      spilloverRecruited = ro.recruited;
+      results.push(`${other} (spillover): ${ro.recruited} line(s), ${ro.total} total${ro.full ? ' [full]' : ''}`);
+    }
+
+    const recruitedLines = branchRecruited + rd.recruited + spilloverRecruited;
+
+    // All done only when both branch tabs are full (branch === null, meaning we visited
+    // both and neither had room) AND 对楼车 is full. (When spillover ran and filled the
+    // other branch, the next cycle's pre-check catches the all-full state.)
+    const allFull = branch === null && rd.full;
+
+    return { results, recruitedLines, allFull };
+  }
+
+  // ===========================================================================
+  // PHASES 1 & 3 — navigation
+  // ===========================================================================
+  async function navToBoxScreen() {
+    for (let attempt = 1; attempt <= CFG.navRetries; attempt += 1) {
+      if (popup()) await closePopupSafely('before nav to box');
+
+      try {
+        if (window.shop_top_navi && typeof window.shop_top_navi.jump === 'function') {
+          window.shop_top_navi.jump('shop|shop_top|shop_box');
+        } else {
+          const li = Array.from(document.querySelectorAll('li[msg="我的锦囊"]')).find(isVisible);
+          if (li) li.click();
+        }
+      } catch (e) {
+        log(`nav-to-box trigger failed: ${e.message || e}`);
+      }
+
+      const ready = await waitFor(() => findDiamondPouchButton(), CFG.navTimeoutMs);
+      if (ready) {
+        log('我的锦囊 (box) screen ready.');
+        return true;
+      }
+      log(`box screen not ready (attempt ${attempt}/${CFG.navRetries}).`);
+      await sleep(CFG.navBackoffMs);
+    }
+    fail('could not reach 我的锦囊 box screen (pouch button never appeared).');
+  }
+
+  // 军事 (top-level) → 征兵 (sub-tab). Ready only once the active 征兵 panel actually
+  // renders a target troop — guards against returning while still on another screen.
+  function recruitScreenReady() {
+    // Require the 征兵 sub-nav to be actually VISIBLE (not just present in the DOM) and
+    // all three tabs findable. textContent of a hidden panel was a false-positive that
+    // let the survey run before the tabs rendered → "cannot find tab".
+    const navi = document.querySelector('#military_soldiers_navi');
+    if (!navi || !isVisible(navi)) return false;
+    return CFG.targets.every((t) => !!getTabByLabel(t.tab));
+  }
+
+  async function navToRecruitScreen() {
+    if (recruitScreenReady()) {
+      log('征兵 (recruit) screen already open.');
+      return true;
+    }
+
+    for (let attempt = 1; attempt <= CFG.navRetries; attempt += 1) {
+      if (popup()) await closePopupSafely('before nav to recruit');
+
+      // Step 1: open the 军事 top-level section (reveals the 征兵 sub-nav).
+      try {
+        const military = document.querySelector('#military_a');
+        if (military) military.click();
+        else location.hash = 'military';
+      } catch (e) {
+        log(`军事 click failed: ${e.message || e}`);
+      }
+
+      // Step 2: click 征兵 once its sub-link is visible.
+      const recruitTab =
+        (await waitFor(() => {
+          const a = document.querySelector('#military_soldiers_a');
+          return a && isVisible(a) ? a : null;
+        }, CFG.navTimeoutMs)) || document.querySelector('#military_soldiers_a');
+
+      try {
+        if (recruitTab) recruitTab.click();
+        else location.hash = 'military_soldiers';
+      } catch (e) {
+        log(`征兵 click failed: ${e.message || e}`);
+      }
+
+      // Legacy AJAX fills the panel after the nav goes active; wait for it to render.
+      const ready = await waitFor(recruitScreenReady, CFG.navTimeoutMs);
+      if (ready) {
+        await sleep(500);
+        log('征兵 (recruit) screen ready.');
+        return true;
+      }
+      log(`recruit screen not ready (attempt ${attempt}/${CFG.navRetries}).`);
+      await sleep(CFG.navBackoffMs);
+    }
+    fail('could not reach 征兵 recruit screen (征兵 panel never rendered the troops).');
+  }
+
+  // ===========================================================================
+  // SPEED-UP (speedUpArmyV5 logic) — always pays 礼金券, never 金币
+  // ===========================================================================
+  function textNearInput(input) {
+    let s = '';
+    let n = input.nextSibling;
+    for (let i = 0; n && i < 14; i += 1, n = n.nextSibling) {
+      if (n.nodeType === Node.TEXT_NODE) s += n.textContent;
+      if (n.nodeType === Node.ELEMENT_NODE) s += n.innerText || n.textContent || n.alt || '';
+      if (/金币|礼金券/.test(s)) break;
+    }
+    if (!/金币|礼金券/.test(s)) {
+      const row = input.closest?.('tr, label, td, div');
+      s += row ? (row.innerText || row.textContent || '') : '';
+    }
+    return clean(s);
+  }
+
+  function getPaymentRadios(p) {
+    const radios = Array.from(p.querySelectorAll('input[type="radio"]'));
+    const labels = radios.map(textNearInput);
+    let giftIdx = labels.findIndex((t) => t.includes('礼金券'));
+    let goldIdx = labels.findIndex((t) => t.includes('金币'));
+    const t = popupFullText(p);
+    if (radios.length === 2 && t.includes('支付方式') && t.includes('金币') && t.includes('礼金券')) {
+      if (goldIdx < 0) goldIdx = 0;
+      if (giftIdx < 0) giftIdx = 1;
+    }
+    return {
+      radios,
+      labels,
+      goldRadio: goldIdx >= 0 ? radios[goldIdx] : null,
+      giftRadio: giftIdx >= 0 ? radios[giftIdx] : null
+    };
+  }
+
+  // Force 礼金券 on and prove 金币 is off before any confirm click. Hard money guard.
+  function selectAndVerifyGift(p, stage) {
+    const pay = getPaymentRadios(p);
+    if (pay.radios.length < 2) fail(`${stage}: cannot find two payment radio buttons.`);
+    if (!pay.giftRadio) fail(`${stage}: cannot identify 礼金券 radio. Labels: ${pay.labels.join(' | ')}`);
+    if (!pay.goldRadio) fail(`${stage}: cannot identify 金币 radio. Labels: ${pay.labels.join(' | ')}`);
+    if (pay.giftRadio.disabled) fail(`${stage}: 礼金券 radio is disabled (out of 礼金券?).`);
+    pay.giftRadio.click();
+    pay.giftRadio.checked = true;
+    pay.giftRadio.dispatchEvent(new Event('input', { bubbles: true }));
+    pay.giftRadio.dispatchEvent(new Event('change', { bubbles: true }));
+    if (!pay.giftRadio.checked) fail(`${stage}: 礼金券 radio did not become checked.`);
+    if (pay.goldRadio.checked) fail(`${stage}: 金币 radio is still checked. I will NOT click confirm.`);
+    return pay;
+  }
+
+  function looksLikeSpeedupConfirm(el) {
+    const txt = clean(el.innerText || el.textContent || el.value || el.alt || el.title || '');
+    const src = clean(el.src || el.getAttribute?.('src') || '');
+    const onclick = clean(el.getAttribute?.('onclick') || '');
+    if (/n_gb\.gif/i.test(src) || txt === '关闭' || txt === '关') return false;
+    if (/n_kq\.gif|box_start\.gif|kq\.gif|n_jh\.gif/i.test(src)) return true;
+    if (txt === '激活' || txt === '确定' || txt === '确认') return true;
+    if (onclick.includes('item_action') || onclick.includes('item_res_action') || onclick.includes('item_box_action')) return true;
+    return false;
+  }
+
+  function findSpeedupConfirmButton(p) {
+    if (!p) return null;
+    const footer = p.querySelector('.kj_c_c') || p;
+    return visibleControls(footer).find(looksLikeSpeedupConfirm) || visibleControls(p).find(looksLikeSpeedupConfirm) || null;
+  }
+
+  function classifySpeedupPopup(p = popup()) {
+    if (!p) return { kind: 'none', text: '', bodyText: '', fullText: '' };
+    const fullText = popupFullText(p);
+    const bodyText = popupBodyText(p);
+    const text = bodyText || fullText;
+    if (!text) return { kind: 'empty', text, bodyText, fullText };
+    if (CFG.successText.test(fullText) || CFG.successText.test(bodyText)) return { kind: 'success', text, bodyText, fullText };
+    if (CFG.maxReachedText.test(fullText) || CFG.maxReachedText.test(bodyText)) return { kind: 'max', text, bodyText, fullText };
+    if (CFG.insufficientGiftText.test(fullText) || CFG.insufficientGiftText.test(bodyText)) return { kind: 'insufficient_gift', text, bodyText, fullText };
+    const hasPayment = fullText.includes('支付方式');
+    const hasGold = fullText.includes('金币');
+    const hasGift = fullText.includes('礼金券');
+    const hasPrompt = CFG.expectedPrompt.test(fullText) || CFG.expectedPrompt.test(bodyText);
+    const pay = getPaymentRadios(p);
+    const confirmBtn = findSpeedupConfirmButton(p);
+    if (hasPrompt && hasPayment && hasGold && hasGift && pay.radios.length >= 2 && confirmBtn) {
+      return { kind: 'confirm', text, bodyText, fullText };
+    }
+    if ((hasPrompt || hasPayment) && (hasGold || hasGift)) return { kind: 'confirm_loading', text, bodyText, fullText };
+    if (CFG.softErrorText.test(fullText) || CFG.softErrorText.test(bodyText)) return { kind: 'soft_error', text, bodyText, fullText };
+    return { kind: 'unknown', text, bodyText, fullText };
+  }
+
+  function getActiveArmyLabel() {
+    const activeTab = document.querySelector('#military_soldiers_navi a.on');
+    return activeTab ? clean(activeTab.textContent) : '当前兵营';
+  }
+
+  function parseQueueKey(a) {
+    const onclick = a.getAttribute('onclick') || '';
+    const m = onclick.match(/item_res_action_new\(\s*([^,\s]+)\s*,\s*['"]?(\d+)/);
+    return m ? `${m[1]}:${m[2]}` : clean(onclick).slice(0, 80);
+  }
+
+  function getQueueActivationRows() {
+    const root = getActivePanel();
+    return Array.from(root.querySelectorAll('tr'))
+      .filter(isVisible)
+      .map((row) => {
+        const btn = Array.from(row.querySelectorAll('a')).find(
+          (a) =>
+            clean(a.textContent) === '激活' &&
+            (a.getAttribute('onclick') || '').includes('item_res_action_new') &&
+            isVisible(a)
+        );
+        if (!btn) return null;
+        const cells = Array.from(row.querySelectorAll('td')).map((td) => clean(td.textContent));
+        return { row, btn, key: parseQueueKey(btn), count: cells[1] || '', troop: cells[2] || '', needTime: cells[3] || '' };
+      })
+      .filter(Boolean);
+  }
+
+  async function switchToArmyTab(label) {
+    if (popupFullText()) await closePopupSafely('before speed-up tab switch');
+    const tab = await waitFor(() => getTabByLabel(label), CFG.tabFindTimeoutMs);
+    if (!tab) {
+      log(`speed-up: tab not found, skipping: ${label}`);
+      return false;
+    }
+    log(`speed-up switching to tab: ${label}`);
+    tab.click();
+    await waitFor(() => getActiveArmyLabel() === label, CFG.tabActiveTimeoutMs);
+    await sleep(CFG.tabSettleMs);
+    await waitFor(() => getQueueActivationRows().length > 0, CFG.tabRowsTimeoutMs);
+    await sleep(CFG.tabPostReadyWaitMs);
+    return true;
+  }
+
+  // Up to maxSpeedupsPerLine blind speed-ups on one queue line. Each round = click 激活
+  // → force 礼金券 → confirm → wait result → close. 金币 never changes; max-reached closes
+  // harmlessly. 'success' vs 'max' are both fine.
+  async function speedOneLine(queueKey, tabLabel, lineNo, startGold) {
+    if (popupFullText()) await closePopupSafely(`${tabLabel} line ${lineNo} start`);
+    let speedups = 0;
+
+    for (let round = 1; round <= CFG.maxSpeedupsPerLine; round += 1) {
+      if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()}. Stopping immediately.`);
+
+      const row = getQueueActivationRows().find((r) => r.key === queueKey);
+      if (!row) {
+        log(`${tabLabel} line ${lineNo}: 激活 button gone, treating line as done. key=${queueKey}`);
+        break;
+      }
+
+      log(`${tabLabel} line ${lineNo} round ${round}/${CFG.maxSpeedupsPerLine}: target=${row.troop || '?'} count=${row.count} key=${row.key}`);
+      row.btn.click();
+
+      const open = await waitForDecision(
+        classifySpeedupPopup,
+        ['confirm', 'max', 'insufficient_gift', 'soft_error', 'unknown'],
+        CFG.popupReadyTimeoutMs,
+        `${tabLabel} line ${lineNo} round ${round} open`
+      );
+
+      if (open.kind === 'max') {
+        log(`${tabLabel} line ${lineNo}: max speed-up reached. Done with this line.`);
+        await closePopupSafely('max before confirm');
+        break;
+      }
+      if (open.kind === 'insufficient_gift') {
+        await closePopupSafely('insufficient gift');
+        fail(`${tabLabel} line ${lineNo}: 礼金券不足 (unexpected): ${(open.fullText || open.text).slice(0, 160)}`);
+      }
+      if (open.kind === 'soft_error') {
+        log(`${tabLabel} line ${lineNo} round ${round}: soft/server error before confirm; closing and retrying.`);
+        await closePopupSafely('soft error before confirm');
+        continue;
+      }
+      if (open.kind !== 'confirm') {
+        await closePopupSafely('unexpected before confirm');
+        fail(`${tabLabel} line ${lineNo} round ${round}: unexpected popup kind=${open.kind}. text=${(open.fullText || open.text).slice(0, 200)}`);
+      }
+
+      const p = popup();
+      selectAndVerifyGift(p, `${tabLabel} line ${lineNo} round ${round} pre-confirm`);
+      const confirmBtn = findSpeedupConfirmButton(p);
+      if (!confirmBtn) {
+        await closePopupSafely('no confirm button');
+        fail(`${tabLabel} line ${lineNo} round ${round}: confirm button vanished.`);
+      }
+      selectAndVerifyGift(p, `${tabLabel} line ${lineNo} round ${round} final safety`);
+      confirmBtn.click();
+
+      const result = await waitForDecision(
+        classifySpeedupPopup,
+        ['success', 'max', 'insufficient_gift', 'soft_error', 'unknown'],
+        CFG.popupResultTimeoutMs,
+        `${tabLabel} line ${lineNo} round ${round} result`
+      );
+
+      if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} after confirm. Stopping immediately.`);
+
+      if (result.kind === 'max') {
+        log(`${tabLabel} line ${lineNo}: max reached after confirm. Done with this line.`);
+        await closePopupSafely('max after confirm');
+        break;
+      }
+      if (result.kind === 'insufficient_gift') {
+        await closePopupSafely('insufficient gift after confirm');
+        fail(`${tabLabel} line ${lineNo}: 礼金券不足 after confirm (unexpected): ${(result.fullText || result.text).slice(0, 160)}`);
+      }
+      if (result.kind === 'success') {
+        speedups += 1;
+        log(`${tabLabel} line ${lineNo} round ${round}: success (${speedups} so far).`);
+      } else if (result.kind === 'soft_error') {
+        log(`${tabLabel} line ${lineNo} round ${round}: soft result error; closing and continuing.`);
+      } else {
+        log(`${tabLabel} line ${lineNo} round ${round}: unrecognized result, continuing. text=${(result.fullText || result.text).slice(0, 160)}`);
+      }
+
+      await closePopupSafely('end of round');
+      await sleep(CFG.betweenRoundsWaitMs);
+    }
+
+    if (popupFullText()) await closePopupSafely('end of line');
+    await sleep(CFG.betweenLinesWaitMs);
+    return speedups;
+  }
+
+  async function processSpeedupTab(tabLabel, startGold) {
+    const rows = getQueueActivationRows();
+    if (!rows.length) {
+      log(`${tabLabel}: no 激活 buttons; skipping.`);
+      return { lines: 0, speedups: 0, failedLines: 0 };
+    }
+
+    const keys = rows.map((r) => r.key).filter(Boolean);
+    const seen = new Set();
+    let lines = 0;
+    let speedups = 0;
+    let failedLines = 0;
+
+    log(`${tabLabel}: ${keys.length} queue line(s).`);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (seen.has(keys[i])) continue;
+      seen.add(keys[i]);
+      lines += 1;
+
+      let done = false;
+      for (let attempt = 1; attempt <= 1 + CFG.maxLineRetries && !done; attempt += 1) {
+        try {
+          speedups += await speedOneLine(keys[i], tabLabel, i + 1, startGold);
+          done = true;
+        } catch (e) {
+          if (e && e.fatal) throw e;
+          log(`${tabLabel} line ${i + 1}: attempt ${attempt}/${1 + CFG.maxLineRetries} failed: ${e.message || e}`);
+          if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} after a failure. Stopping immediately.`);
+          if (popupFullText()) await closePopupSafely('cleanup after failure');
+          if (attempt <= CFG.maxLineRetries) {
+            await sleep(CFG.retryBackoffMs * attempt);
+          } else {
+            failedLines += 1;
+            log(`${tabLabel} line ${i + 1}: giving up after ${attempt} attempt(s); moving to next line.`);
+          }
+        }
+      }
+    }
+    return { lines, speedups, failedLines };
+  }
+
+  async function runSpeedup(startGold) {
+    await navToRecruitScreen();
+
+    const startGift = giftNow();
+    if (!Number.isFinite(startGift)) {
+      log('cannot read #gift_money 礼金券 value; skipping speed-up.');
+      return 'skipped (cannot read 礼金券)';
+    }
+    if (startGift < CFG.minGiftToRun) {
+      log(`礼金券 too low (${startGift}); skipping speed-up.`);
+      return `skipped (礼金券=${startGift})`;
+    }
+
+    log(`speed-up start: 礼金券=${startGift}`);
+    let totalLines = 0;
+    let totalSpeedups = 0;
+    let totalFailedLines = 0;
+
+    for (const tabLabel of CFG.speedupTabLabels) {
+      if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()}. Stopping.`);
+      if (!(await switchToArmyTab(tabLabel))) continue;
+      const r = await processSpeedupTab(tabLabel, startGold);
+      totalLines += r.lines;
+      totalSpeedups += r.speedups;
+      totalFailedLines += r.failedLines;
+      log(`${tabLabel}: ${r.lines} line(s), ${r.speedups} speed-up(s), ${r.failedLines} failed line(s).`);
+    }
+
+    return `${totalSpeedups} speed-up(s) over ${totalLines} line(s); ${totalFailedLines} failed; 礼金券 now ${giftNow()}`;
+  }
+
+  // Pre-cycle gate: are ALL three army queues already full? Visits each tab and reads
+  // its 队列数, returning false as soon as one tab has a free line. Used to skip opening
+  // boxes when there is nothing left to recruit.
+  async function allArmyQueuesFull() {
+    await navToRecruitScreen();
+    for (const t of CFG.targets) {
+      await switchToTab(t);
+      const q = parseQueueCount();
+      const full = q ? q.full : false;
+      log(`pre-cycle check ${t.troop}: queue ${q ? `${q.used}/${q.max}` : '?/?'} → ${full ? 'full' : 'has room'}.`);
+      if (!full) return false;
+    }
+    return true;
+  }
+
+  // ===========================================================================
+  // Orchestration — loop {check full? → box → recruit} then speed up all queues
+  // ===========================================================================
+  async function runFullProcess() {
+    const startGold = goldNow();
+    if (!Number.isFinite(startGold)) failFatal('cannot read #main_money 金币 value.');
+
+    const branchName = CFG.branchPreference === 'ba' ? '霸王骑' : '修罗';
+    const ok = window.confirm(
+      `FULL PROCESS (auto, looping)\n\n` +
+        `Repeat until all 3 queues are full:\n` +
+        `  • open 钻石锦囊 for resources\n` +
+        `  • recruit ${branchName} first, then 对楼车 (only lines ≥${Math.round(CFG.minLineFillRatio * 100)}% full)\n` +
+        `Then speed up ALL queues with 礼金券.\n\n` +
+        `金币 safety check: ${startGold} (never spent; aborts if it changes).\n\nContinue?`
+    );
+    if (!ok) return log('cancelled by user.');
+
+    let cycle = 0;
+    let noProgress = 0;
+    let firstBoxRound = true; // 粮食 is mandatory on the very first box round only
+    let stopReason = `reached max cycles (${CFG.maxCycles})`;
+    const cycleSummaries = [];
+
+    while (cycle < CFG.maxCycles) {
+      // Before opening ANY boxes, stop if every army queue is already full — no point
+      // gathering resources we cannot queue.
+      if (await allArmyQueuesFull()) {
+        stopReason = cycle === 0 ? 'all queues already full (no boxes opened)' : 'all queues full';
+        break;
+      }
+
+      cycle += 1;
+      log(`========== cycle ${cycle}/${CFG.maxCycles} ==========`);
+
+      // A) gather resources. First box round also requires 粮食; later rounds do not.
+      resetBoxState();
+      await navToBoxScreen();
+      if (firstBoxRound) log('first box round: 粮食 is mandatory this round.');
+      const box = await openBoxesUntilDone(startGold, firstBoxRound);
+      firstBoxRound = false;
+
+      // B) recruit (branch first, then 对楼车)
+      await navToRecruitScreen();
+      const rec = await recruitOptimized(startGold);
+
+      cycleSummaries.push(`cycle ${cycle}: ${box.boxesOpened} box(es) — ${rec.results.join('; ')}`);
+      log(`cycle ${cycle}: recruited ${rec.recruitedLines} line(s). ${rec.results.join(' | ')}`);
+
+      if (rec.allFull) {
+        stopReason = 'all queues full';
+        break;
+      }
+      if (rec.recruitedLines === 0) {
+        noProgress += 1;
+        log(`no lines recruited this cycle (${noProgress}/${CFG.maxNoProgressCycles}).`);
+        if (noProgress >= CFG.maxNoProgressCycles) {
+          stopReason = 'no progress (could not fill remaining lines)';
+          break;
+        }
+      } else {
+        noProgress = 0;
+      }
+    }
+
+    log(`recruit loop done after ${cycle} cycle(s): ${stopReason}.`);
+
+    // C) speed up every queue line with 礼金券
+    const speedSummary = await runSpeedup(startGold);
+
+    if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} by end of run.`);
+
+    const msg =
+      `FULL PROCESS done.\n\n` +
+      `Recruit loop: ${cycle} cycle(s) — ${stopReason}\n` +
+      `${cycleSummaries.join('\n')}\n\n` +
+      `Speed-up: ${speedSummary}\n\n` +
+      `金币 still: ${goldNow()}`;
+    log(msg.replace(/\n/g, ' | '));
+    alert(msg);
+  }
+
+  try {
+    await runFullProcess();
+  } catch (err) {
+    console.error('[full-process-v5]', err);
+    alert(err.message || String(err));
+  }
+})();

@@ -1,0 +1,586 @@
+(async () => {
+  const CFG = {
+    tabLabels: ['步兵营', '骑兵营', '攻城武器'],
+
+    // Each queue line can be sped up at most 4 times. We just do 4 rounds blindly.
+    // Hitting "max reached" early is harmless (no gift is spent), so we don't count.
+    maxSpeedupsPerLine: 4,
+
+    // If a line fails for a retryable reason (latency timeout / render glitch / soft
+    // server error), re-run THAT line from the start up to this many extra times
+    // before giving up and moving to the next line. Already-applied speed-ups just
+    // return "max" on the retry, so re-running a line is safe. Only a 金币 balance
+    // change is fatal (never retried, aborts the run).
+    maxLineRetries: 3,
+    retryBackoffMs: 2500, // multiplied by attempt number, to let a laggy server recover
+
+    // ---- Speed: poll instead of sleeping. The big numbers below are TIMEOUTS
+    // (upper bounds for a stalled server), NOT fixed waits. On a normal response
+    // each step returns the instant the popup is actually ready, so it costs only
+    // the real round-trip latency. This is the whole speedup vs V4, which slept
+    // ~13s of fixed delays per single speed-up.
+    pollMs: 80,
+
+    // Legacy server latency is real, so keep generous ceilings. Reached only on a stall.
+    popupReadyTimeoutMs: 60000,   // 激活 click -> confirm/max popup
+    popupResultTimeoutMs: 60000,  // confirm click -> result popup
+    popupUnknownGraceMs: 3000,    // an *unrecognized* popup must hold its text this long
+                                  // before we trust it (defeats piecewise/slow rendering)
+
+    // Tabs switch rarely (3x total), so favor correctness over shaving seconds here.
+    tabActiveTimeoutMs: 15000,
+    tabSettleMs: 3000,            // legacy AJAX loads panel content after the tab goes active
+    tabRowsTimeoutMs: 8000,       // a tab may legitimately have 0 queue lines
+    tabPostReadyWaitMs: 400,
+
+    closeGoneTimeoutMs: 12000,
+    afterCloseWaitMs: 250,
+    betweenRoundsWaitMs: 150,
+    betweenLinesWaitMs: 350,
+
+    expectedPrompt: /缩减50%.*时间|时间.*缩减50%|缩短50%.*时间|时间.*缩短50%/,
+    successText: /激活成功.*(缩减|缩短).*50%|激活成功.*时间.*(缩减|缩短)了?50%/,
+    maxReachedText: /当前城池没有征募兵任务|最少10秒一个|没有征募.*任务|没有.*征募兵任务/,
+    insufficientGiftText: /礼金券不足|礼金不足|余额不足|不足以支付|礼金券.*不足/,
+    softErrorText: /系统繁忙|请稍后|网络.*错误|请求.*失败|操作失败|超时|刷新后.*重试/
+  };
+
+  const clean = (s) => String(s || '').replace(/\s+/g, '');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const log = (...args) => console.log('[gift-army-speed-v5]', ...args);
+
+  // Two failure classes:
+  //  - fail()      = retryable (latency timeout, render glitch, soft error). The
+  //                  current line is retried up to CFG.maxLineRetries times.
+  //  - failFatal() = money safety (金币 moved). NEVER retried; aborts the run.
+  //                  (礼金券不足 is NOT treated as fatal — it shouldn't happen.)
+  class StopError extends Error {
+    constructor(msg, fatal) {
+      super('STOPPED: ' + msg);
+      this.fatal = !!fatal;
+    }
+  }
+  const fail = (msg) => {
+    throw new StopError(msg, false);
+  };
+  const failFatal = (msg) => {
+    throw new StopError(msg, true);
+  };
+
+  const popup = () => document.querySelector('#contents_table1');
+
+  function isVisible(el) {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle ? getComputedStyle(el) : null;
+      return !!(
+        (el.offsetWidth || el.offsetHeight || el.getClientRects().length) &&
+        (!style || (style.display !== 'none' && style.visibility !== 'hidden'))
+      );
+    } catch (e) {
+      return !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+    }
+  }
+
+  function visibleControls(root) {
+    if (!root) return [];
+    return Array.from(root.querySelectorAll('img, input, button, a, span')).filter(isVisible);
+  }
+
+  function popupFullText(p = popup()) {
+    return clean(p?.innerText || p?.textContent || '');
+  }
+
+  function popupBodyText(p = popup()) {
+    if (!p) return '';
+    const body = p.querySelector('.kj_c_b') || p.querySelector('.kj_c') || p;
+    return clean(body.innerText || body.textContent || '');
+  }
+
+  const numFrom = (selector) => {
+    const txt = clean(document.querySelector(selector)?.textContent || '');
+    const n = Number(txt.replace(/[^0-9.-]/g, ''));
+    return Number.isFinite(n) ? n : NaN;
+  };
+
+  const goldNow = () => numFrom('#main_money');
+  const giftNow = () => numFrom('#gift_money');
+
+  async function waitFor(fn, timeoutMs, stepMs = CFG.pollMs) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const v = fn();
+      if (v) return v;
+      await sleep(stepMs);
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Popup classification (kept from V4 — this is what keeps "gift only" safe).
+  // ---------------------------------------------------------------------------
+  function textNearInput(input) {
+    let s = '';
+    let n = input.nextSibling;
+    for (let i = 0; n && i < 14; i += 1, n = n.nextSibling) {
+      if (n.nodeType === Node.TEXT_NODE) s += n.textContent;
+      if (n.nodeType === Node.ELEMENT_NODE) s += n.innerText || n.textContent || n.alt || '';
+      if (/金币|礼金券/.test(s)) break;
+    }
+    if (!/金币|礼金券/.test(s)) {
+      const row = input.closest?.('tr, label, td, div');
+      s += row ? (row.innerText || row.textContent || '') : '';
+    }
+    return clean(s);
+  }
+
+  function getPaymentRadios(p) {
+    const radios = Array.from(p.querySelectorAll('input[type="radio"]'));
+    const labels = radios.map(textNearInput);
+
+    let giftIdx = labels.findIndex((t) => t.includes('礼金券'));
+    let goldIdx = labels.findIndex((t) => t.includes('金币'));
+
+    const t = popupFullText(p);
+    if (radios.length === 2 && t.includes('支付方式') && t.includes('金币') && t.includes('礼金券')) {
+      if (goldIdx < 0) goldIdx = 0;
+      if (giftIdx < 0) giftIdx = 1;
+    }
+
+    return {
+      radios,
+      labels,
+      goldRadio: goldIdx >= 0 ? radios[goldIdx] : null,
+      giftRadio: giftIdx >= 0 ? radios[giftIdx] : null
+    };
+  }
+
+  // Forces 礼金券, then proves 金币 is NOT selected. This is the hard money guard:
+  // item_action_new() pays with whichever radio is checked, so we never click
+  // confirm unless the gift radio is on and the gold radio is off.
+  function selectAndVerifyGift(p, stage) {
+    const pay = getPaymentRadios(p);
+    if (pay.radios.length < 2) fail(`${stage}: cannot find two payment radio buttons.`);
+    if (!pay.giftRadio) fail(`${stage}: cannot identify 礼金券 radio. Labels: ${pay.labels.join(' | ')}`);
+    if (!pay.goldRadio) fail(`${stage}: cannot identify 金币 radio. Labels: ${pay.labels.join(' | ')}`);
+    if (pay.giftRadio.disabled) fail(`${stage}: 礼金券 radio is disabled (out of 礼金券?).`);
+
+    pay.giftRadio.click();
+    pay.giftRadio.checked = true;
+    pay.giftRadio.dispatchEvent(new Event('input', { bubbles: true }));
+    pay.giftRadio.dispatchEvent(new Event('change', { bubbles: true }));
+
+    if (!pay.giftRadio.checked) fail(`${stage}: 礼金券 radio did not become checked.`);
+    if (pay.goldRadio.checked) fail(`${stage}: 金币 radio is still checked. I will NOT click confirm.`);
+    return pay;
+  }
+
+  function looksLikeConfirm(el) {
+    const txt = clean(el.innerText || el.textContent || el.value || el.alt || el.title || '');
+    const src = clean(el.src || el.getAttribute?.('src') || '');
+    const onclick = clean(el.getAttribute?.('onclick') || '');
+    if (/n_gb\.gif/i.test(src) || txt === '关闭' || txt === '关') return false;
+    if (/n_kq\.gif|box_start\.gif|kq\.gif|n_jh\.gif/i.test(src)) return true;
+    if (txt === '激活' || txt === '确定' || txt === '确认') return true;
+    if (onclick.includes('item_action') || onclick.includes('item_res_action') || onclick.includes('item_box_action')) return true;
+    return false;
+  }
+
+  function findConfirmButton(p) {
+    if (!p) return null;
+    const footer = p.querySelector('.kj_c_c') || p;
+    return visibleControls(footer).find(looksLikeConfirm) || visibleControls(p).find(looksLikeConfirm) || null;
+  }
+
+  function findCloseButton(p = popup()) {
+    if (!p) return null;
+    const match = (el) => {
+      const txt = clean(el.innerText || el.textContent || el.value || el.alt || el.title || '');
+      const src = clean(el.src || el.getAttribute?.('src') || '');
+      return /n_gb\.gif/i.test(src) || txt === '关闭' || txt === '关';
+    };
+    const footer = p.querySelector('.kj_c_c') || p;
+    return visibleControls(footer).find(match) || visibleControls(p).find(match) || null;
+  }
+
+  function classifyPopup(p = popup()) {
+    if (!p) return { kind: 'none', text: '', bodyText: '', fullText: '' };
+    const fullText = popupFullText(p);
+    const bodyText = popupBodyText(p);
+    const text = bodyText || fullText;
+    if (!text) return { kind: 'empty', text, bodyText, fullText };
+
+    if (CFG.successText.test(fullText) || CFG.successText.test(bodyText)) return { kind: 'success', text, bodyText, fullText };
+    if (CFG.maxReachedText.test(fullText) || CFG.maxReachedText.test(bodyText)) return { kind: 'max', text, bodyText, fullText };
+    if (CFG.insufficientGiftText.test(fullText) || CFG.insufficientGiftText.test(bodyText)) return { kind: 'insufficient_gift', text, bodyText, fullText };
+
+    const hasPayment = fullText.includes('支付方式');
+    const hasGold = fullText.includes('金币');
+    const hasGift = fullText.includes('礼金券');
+    const hasPrompt = CFG.expectedPrompt.test(fullText) || CFG.expectedPrompt.test(bodyText);
+    const pay = getPaymentRadios(p);
+    const confirmBtn = findConfirmButton(p);
+
+    // 'confirm' only matches once the popup is FULLY rendered (both radios + the
+    // confirm button + the prompt + both currency words). That is why we can
+    // accept it instantly with no stability timer.
+    if (hasPrompt && hasPayment && hasGold && hasGift && pay.radios.length >= 2 && confirmBtn) {
+      return { kind: 'confirm', text, bodyText, fullText };
+    }
+    if ((hasPrompt || hasPayment) && (hasGold || hasGift)) return { kind: 'confirm_loading', text, bodyText, fullText };
+    if (CFG.softErrorText.test(fullText) || CFG.softErrorText.test(bodyText)) return { kind: 'soft_error', text, bodyText, fullText };
+    return { kind: 'unknown', text, bodyText, fullText };
+  }
+
+  // Returns the instant a *recognized* popup kind appears (confirm/max/success/...).
+  // An UNRECOGNIZED popup ('unknown') is only accepted after its text has stayed
+  // identical for popupUnknownGraceMs — so a slowly/partially rendering popup, whose
+  // text keeps changing, never gets mistaken for a settled unknown result.
+  async function waitForDecision(acceptKinds, timeoutMs, stage) {
+    const end = Date.now() + timeoutMs;
+    let unknownText = null;
+    let unknownSince = 0;
+
+    while (Date.now() < end) {
+      const info = classifyPopup(popup());
+
+      if (info.kind === 'unknown') {
+        const t = info.fullText || info.text;
+        if (t === unknownText) {
+          if (acceptKinds.includes('unknown') && Date.now() - unknownSince >= CFG.popupUnknownGraceMs) return info;
+        } else {
+          unknownText = t;
+          unknownSince = Date.now();
+        }
+      } else {
+        // none / empty / confirm_loading reset the unknown debounce because the
+        // popup is still in motion; recognized kinds return immediately.
+        unknownText = null;
+        unknownSince = 0;
+        if (acceptKinds.includes(info.kind)) return info;
+      }
+
+      await sleep(CFG.pollMs);
+    }
+
+    const info = classifyPopup(popup());
+    fail(`${stage}: timed out waiting for [${acceptKinds.join(', ')}]. kind=${info.kind}, text=${(info.fullText || info.text).slice(0, 240)}`);
+  }
+
+  async function waitForPopupGoneOrBlank(timeoutMs = CFG.closeGoneTimeoutMs) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const p = popup();
+      if (!p || (!popupFullText(p) && !isVisible(p))) return true;
+      await sleep(CFG.pollMs);
+    }
+    return !popup() || !popupFullText();
+  }
+
+  async function closePopupSafely(reason = '') {
+    const p = popup();
+    if (!p) return true;
+    const txt = popupFullText(p);
+    if (txt) log(`closing popup${reason ? ` (${reason})` : ''}: ${txt.slice(0, 120)}`);
+
+    const btn = findCloseButton(p);
+    if (btn) {
+      btn.click();
+    } else if (window.mask && typeof window.mask.remove === 'function') {
+      try {
+        window.mask.remove();
+        if (popup()) window.mask.remove();
+      } catch (e) {
+        log(`mask.remove failed: ${e.message || e}`);
+      }
+    } else {
+      fail('cannot find close button and mask.remove is unavailable.');
+    }
+
+    const gone = await waitForPopupGoneOrBlank(CFG.closeGoneTimeoutMs);
+    await sleep(CFG.afterCloseWaitMs);
+    return gone;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tabs and queue rows
+  // ---------------------------------------------------------------------------
+  function getArmyTabs() {
+    return Array.from(document.querySelectorAll('#military_soldiers_navi a, a'))
+      .filter(isVisible)
+      .filter((a) => CFG.tabLabels.includes(clean(a.textContent)));
+  }
+
+  function getTabByLabel(label) {
+    return getArmyTabs().find((a) => clean(a.textContent) === label) || null;
+  }
+
+  function getActiveArmyLabel() {
+    const activeTab =
+      document.querySelector('#military_soldiers_navi a.on') ||
+      getArmyTabs().find((a) => a.className && String(a.className).includes('on'));
+    return activeTab ? clean(activeTab.textContent) : '当前兵营';
+  }
+
+  function getActiveArmyPanel() {
+    const panels = Array.from(document.querySelectorAll('#military_soldiers [id^="soldier_train_"]'));
+    return (
+      panels.find((p) => p.className && String(p.className).includes('active-tab-body')) ||
+      panels.find(isVisible) ||
+      document.querySelector('#military_soldiers') ||
+      document
+    );
+  }
+
+  function parseQueueKey(a) {
+    const onclick = a.getAttribute('onclick') || '';
+    const m = onclick.match(/item_res_action_new\(\s*([^,\s]+)\s*,\s*['"]?(\d+)/);
+    return m ? `${m[1]}:${m[2]}` : clean(onclick).slice(0, 80);
+  }
+
+  function getQueueActivationRows() {
+    const root = getActiveArmyPanel();
+    return Array.from(root.querySelectorAll('tr'))
+      .filter(isVisible)
+      .map((row) => {
+        const btn = Array.from(row.querySelectorAll('a')).find(
+          (a) =>
+            clean(a.textContent) === '激活' &&
+            (a.getAttribute('onclick') || '').includes('item_res_action_new') &&
+            isVisible(a)
+        );
+        if (!btn) return null;
+        const cells = Array.from(row.querySelectorAll('td')).map((td) => clean(td.textContent));
+        return { row, btn, key: parseQueueKey(btn), count: cells[1] || '', troop: cells[2] || '', needTime: cells[3] || '' };
+      })
+      .filter(Boolean);
+  }
+
+  async function switchToArmyTab(label) {
+    if (popupFullText()) await closePopupSafely('before tab switch');
+
+    const tab = getTabByLabel(label);
+    if (!tab) {
+      log(`tab not found, skipping: ${label}`);
+      return false;
+    }
+
+    log(`switching to tab: ${label}`);
+    tab.click();
+
+    // Gate on the nav marking this tab active. IMPORTANT: do NOT also gate on
+    // "rows > 0" — the OLD tab's rows are still in the DOM right after the click,
+    // which would let us return early and process the wrong tab's queue.
+    await waitFor(() => getActiveArmyLabel() === label, CFG.tabActiveTimeoutMs);
+
+    // Legacy AJAX fills the panel after the tab goes active; let it land.
+    await sleep(CFG.tabSettleMs);
+
+    // Best-effort: a tab may legitimately have zero queue lines.
+    await waitFor(() => getQueueActivationRows().length > 0, CFG.tabRowsTimeoutMs);
+    await sleep(CFG.tabPostReadyWaitMs);
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Core fast loop: up to 4 blind rounds per line. Each round = open popup +
+  // confirm + wait for result + close. We never interpret success vs max; the
+  // only hard guards are "must pay 礼金券, never 金币" and "金币 must not change".
+  // The popup is closed at the END of every round so the next 激活 click always
+  // starts from a clean, empty popup (no stale-popup races on a laggy page).
+  // ---------------------------------------------------------------------------
+  async function speedOneLine(queueKey, tabLabel, lineNo, startGold) {
+    if (popupFullText()) await closePopupSafely(`${tabLabel} line ${lineNo} start`);
+
+    let speedups = 0;
+
+    for (let round = 1; round <= CFG.maxSpeedupsPerLine; round += 1) {
+      if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()}. Stopping immediately.`);
+
+      const row = getQueueActivationRows().find((r) => r.key === queueKey);
+      if (!row) {
+        log(`${tabLabel} line ${lineNo}: 激活 button gone, treating line as done. key=${queueKey}`);
+        break;
+      }
+
+      // ---- Step 1: click 激活, wait for the confirm (or max) popup.
+      log(`${tabLabel} line ${lineNo} round ${round}/${CFG.maxSpeedupsPerLine}: target=${row.troop || '?'} count=${row.count} key=${row.key}`);
+      row.btn.click();
+
+      const open = await waitForDecision(
+        ['confirm', 'max', 'insufficient_gift', 'soft_error', 'unknown'],
+        CFG.popupReadyTimeoutMs,
+        `${tabLabel} line ${lineNo} round ${round} open`
+      );
+
+      if (open.kind === 'max') {
+        log(`${tabLabel} line ${lineNo}: max speed-up reached. Done with this line.`);
+        await closePopupSafely('max before confirm');
+        break;
+      }
+      if (open.kind === 'insufficient_gift') {
+        // 礼金券不足 is not expected to happen; if it ever shows it's almost
+        // certainly a misread, so treat it as a retryable line failure, not a
+        // run-ending abort. (金币 safety below is the real guard.)
+        await closePopupSafely('insufficient gift');
+        fail(`${tabLabel} line ${lineNo}: 礼金券不足 (unexpected): ${(open.fullText || open.text).slice(0, 160)}`);
+      }
+      if (open.kind === 'soft_error') {
+        log(`${tabLabel} line ${lineNo} round ${round}: soft/server error before confirm; closing and retrying.`);
+        await closePopupSafely('soft error before confirm');
+        continue;
+      }
+      if (open.kind !== 'confirm') {
+        await closePopupSafely('unexpected before confirm');
+        fail(`${tabLabel} line ${lineNo} round ${round}: unexpected popup kind=${open.kind}. text=${(open.fullText || open.text).slice(0, 200)}`);
+      }
+
+      // ---- Step 2: force 礼金券, prove 金币 is unchecked, click confirm.
+      const p = popup();
+      selectAndVerifyGift(p, `${tabLabel} line ${lineNo} round ${round} pre-confirm`);
+      const confirmBtn = findConfirmButton(p);
+      if (!confirmBtn) {
+        await closePopupSafely('no confirm button');
+        fail(`${tabLabel} line ${lineNo} round ${round}: confirm button vanished.`);
+      }
+      selectAndVerifyGift(p, `${tabLabel} line ${lineNo} round ${round} final safety`);
+
+      confirmBtn.click(); // -> item_action_new(): mask.remove() then sends the result request
+
+      // ---- Step 3: wait for the result popup (the request finished), check money,
+      // then close so the next round opens clean. success vs max are both fine.
+      const result = await waitForDecision(
+        ['success', 'max', 'insufficient_gift', 'soft_error', 'unknown'],
+        CFG.popupResultTimeoutMs,
+        `${tabLabel} line ${lineNo} round ${round} result`
+      );
+
+      if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()} after confirm. Stopping immediately.`);
+
+      if (result.kind === 'max') {
+        log(`${tabLabel} line ${lineNo}: max reached after confirm. Done with this line.`);
+        await closePopupSafely('max after confirm');
+        break;
+      }
+      if (result.kind === 'insufficient_gift') {
+        // Not expected (see note above) -> retryable line failure, not a hard stop.
+        await closePopupSafely('insufficient gift after confirm');
+        fail(`${tabLabel} line ${lineNo}: 礼金券不足 after confirm (unexpected): ${(result.fullText || result.text).slice(0, 160)}`);
+      }
+
+      if (result.kind === 'success') {
+        speedups += 1;
+        log(`${tabLabel} line ${lineNo} round ${round}: success (${speedups} so far).`);
+      } else if (result.kind === 'soft_error') {
+        log(`${tabLabel} line ${lineNo} round ${round}: soft result error; closing and continuing.`);
+      } else {
+        // 'unknown' result: 金币 is verified unchanged, so at worst we spent 礼金券
+        // (the intended currency). Per "over-clicking is harmless", we continue.
+        log(`${tabLabel} line ${lineNo} round ${round}: unrecognized result, continuing. text=${(result.fullText || result.text).slice(0, 160)}`);
+      }
+
+      await closePopupSafely('end of round');
+      await sleep(CFG.betweenRoundsWaitMs);
+    }
+
+    if (popupFullText()) await closePopupSafely('end of line');
+    await sleep(CFG.betweenLinesWaitMs);
+    return speedups;
+  }
+
+  async function processCurrentTab(tabLabel, startGold) {
+    const rows = getQueueActivationRows();
+    if (!rows.length) {
+      log(`${tabLabel}: no 激活 buttons; skipping.`);
+      return { lines: 0, speedups: 0 };
+    }
+
+    const keys = rows.map((r) => r.key).filter(Boolean);
+    const seen = new Set();
+    let lines = 0;
+    let speedups = 0;
+    let failedLines = 0;
+
+    log(`${tabLabel}: ${keys.length} queue line(s).`);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (seen.has(keys[i])) continue;
+      seen.add(keys[i]);
+      lines += 1;
+
+      // Retry THIS line on retryable failures, resuming right here in the queue.
+      let done = false;
+      for (let attempt = 1; attempt <= 1 + CFG.maxLineRetries && !done; attempt += 1) {
+        try {
+          speedups += await speedOneLine(keys[i], tabLabel, i + 1, startGold);
+          done = true;
+        } catch (e) {
+          if (e && e.fatal) throw e; // money safety -> abort the whole run
+
+          log(`${tabLabel} line ${i + 1}: attempt ${attempt}/${1 + CFG.maxLineRetries} failed: ${e.message || e}`);
+
+          // Re-confirm money is still safe before any retry, then clean up the popup.
+          if (goldNow() !== startGold) {
+            failFatal(`金币 changed from ${startGold} to ${goldNow()} after a failure. Stopping immediately.`);
+          }
+          if (popupFullText()) await closePopupSafely('cleanup after failure');
+
+          if (attempt <= CFG.maxLineRetries) {
+            await sleep(CFG.retryBackoffMs * attempt); // back off longer each try
+          } else {
+            failedLines += 1;
+            log(`${tabLabel} line ${i + 1}: giving up after ${attempt} attempt(s); moving to next line.`);
+          }
+        }
+      }
+    }
+    return { lines, speedups, failedLines };
+  }
+
+  async function run() {
+    const startGold = goldNow();
+    const startGift = giftNow();
+    if (!Number.isFinite(startGold)) failFatal('cannot read #main_money 金币 value.');
+    if (!Number.isFinite(startGift)) failFatal('cannot read #gift_money 礼金券 value.');
+    if (startGift < 3) failFatal(`礼金券 too low: ${startGift}.`);
+
+    const foundTabs = CFG.tabLabels.filter((label) => !!getTabByLabel(label));
+
+    const ok = window.confirm(
+      `Speed-up V5 (fast, poll-based)\n` +
+        `Tabs: ${foundTabs.join(' → ')}\n` +
+        `金币=${startGold}  礼金券=${startGift}\n\n` +
+        `Per line: up to ${CFG.maxSpeedupsPerLine} blind speed-ups.\n` +
+        `- always pays with 礼金券, never 金币\n` +
+        `- stops instantly if 金币 changes\n` +
+        `- hitting max early just closes harmlessly\n\nContinue?`
+    );
+    if (!ok) return log('cancelled by user.');
+
+    let totalLines = 0;
+    let totalSpeedups = 0;
+    let totalFailedLines = 0;
+
+    for (const tabLabel of CFG.tabLabels) {
+      if (goldNow() !== startGold) failFatal(`金币 changed from ${startGold} to ${goldNow()}. Stopping.`);
+      if (!(await switchToArmyTab(tabLabel))) continue;
+      const r = await processCurrentTab(tabLabel, startGold);
+      totalLines += r.lines;
+      totalSpeedups += r.speedups;
+      totalFailedLines += r.failedLines;
+      log(`${tabLabel}: ${r.lines} line(s), ${r.speedups} speed-up(s), ${r.failedLines} failed line(s).`);
+    }
+
+    const msg =
+      `Done.\nLines processed: ${totalLines}\nSpeed-ups applied: ${totalSpeedups}\n` +
+      `Lines failed after retries: ${totalFailedLines}\n金币 still: ${goldNow()}\n礼金券 now: ${giftNow()}`;
+    log(msg.replace(/\n/g, ' | '));
+    alert(msg);
+  }
+
+  try {
+    await run();
+  } catch (err) {
+    console.error('[gift-army-speed-v5]', err);
+    alert(err.message || String(err));
+  }
+})();
